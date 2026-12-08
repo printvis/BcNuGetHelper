@@ -50,6 +50,10 @@ public class RegenerateRuntimeFunction(
             var targets = allVersions ? versions : [versions[^1]];
             foreach (var version in targets)
             {
+                if (await storage.IsRuntimeDisabledAsync(packageId, version, ct))
+                {
+                    continue;
+                }
                 try
                 {
                     await launcher.DispatchAsync(baseUrl, appId.Value, packageId, version, options, ct);

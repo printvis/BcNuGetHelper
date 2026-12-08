@@ -33,6 +33,11 @@ public class UploadFunction(
         }
 
         var runtimeOptions = ReadRuntimeOptions(req);
+        var runtimeEnabled = !req.Query["runtime"].ToString().Equals("false", StringComparison.OrdinalIgnoreCase);
+        if (!runtimeEnabled)
+        {
+            dependencyFiles.Clear();
+        }
 
         var results = new List<UploadedPackage>();
         foreach (var appFile in appFiles)
@@ -74,6 +79,9 @@ public class UploadFunction(
                 await storage.SaveDependencyAsync(manifest.PackageId, version, dependency.FileName, dependency.Content, ct);
             }
 
+            // Remember the choice per app+version so the scheduled regeneration skips opted-out apps.
+            await storage.SetRuntimeDisabledAsync(manifest.PackageId, version, disabled: !runtimeEnabled, ct);
+
             try
             {
                 var logo = LogoExtractor.TryExtract(appFile);
@@ -91,7 +99,14 @@ public class UploadFunction(
 
             // Runtime packages must be compiled per supported BC version, which only a build agent can do;
             // hand that off to the GitHub workflow, which pushes the results back to the runtime feed.
-            await TryDispatchRuntimeWorkflowAsync(req, manifest, version, runtimeOptions, ct);
+            if (runtimeEnabled)
+            {
+                await TryDispatchRuntimeWorkflowAsync(req, manifest, version, runtimeOptions, ct);
+            }
+            else
+            {
+                logger.LogInformation("Runtime generation skipped for {PackageId} {Version} (runtime=false)", manifest.PackageId, version);
+            }
 
             results.Add(new UploadedPackage(manifest.PackageId, version, PackageBuilder.DirectBuildFeeds));
         }

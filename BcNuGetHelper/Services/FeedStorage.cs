@@ -335,6 +335,45 @@ public class FeedStorage(BlobServiceClient blobServiceClient)
 
     private static string DependencyPath(string packageId, string version, string fileName) =>
         $"{PackageBuilder.FeedApps}/{packageId.ToLowerInvariant()}/{version.ToLowerInvariant()}/dependencies/{Path.GetFileName(fileName)}";
+
+    // An app uploaded with runtime=false carries a marker next to its app nupkg, so the scheduled
+    // regeneration leaves it alone. The extra path segments keep it out of the feed scan, and
+    // deleting the app package removes it too.
+    public async Task SetRuntimeDisabledAsync(string packageId, string version, bool disabled, CancellationToken ct)
+    {
+        var blob = _container.GetBlobClient(RuntimeDisabledPath(packageId, version));
+        if (disabled)
+        {
+            await _container.CreateIfNotExistsAsync(cancellationToken: ct);
+            await blob.UploadAsync(new BinaryData("disabled"), overwrite: true, cancellationToken: ct);
+        }
+        else
+        {
+            try
+            {
+                await blob.DeleteIfExistsAsync(cancellationToken: ct);
+            }
+            catch (RequestFailedException ex) when (ex.ErrorCode == BlobErrorCode.ContainerNotFound)
+            {
+                // Nothing stored yet
+            }
+        }
+    }
+
+    public async Task<bool> IsRuntimeDisabledAsync(string packageId, string version, CancellationToken ct)
+    {
+        try
+        {
+            return await _container.GetBlobClient(RuntimeDisabledPath(packageId, version)).ExistsAsync(ct);
+        }
+        catch (RequestFailedException ex) when (ex.ErrorCode == BlobErrorCode.ContainerNotFound)
+        {
+            return false;
+        }
+    }
+
+    private static string RuntimeDisabledPath(string packageId, string version) =>
+        $"{PackageBuilder.FeedApps}/{packageId.ToLowerInvariant()}/{version.ToLowerInvariant()}/runtime/disabled";
 }
 
 /// <summary>Scans the package blobs into memory during startup.</summary>
