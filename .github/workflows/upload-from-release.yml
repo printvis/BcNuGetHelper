@@ -19,6 +19,14 @@ on:
         description: App version to upload (only apps with this version are uploaded; empty = all apps)
         required: false
         default: ''
+      appFolders:
+        description: Comma-separated app folders in the repository to upload, e.g. "PrintVisApp" (only the apps defined by their app.json are uploaded; empty = all apps in the release)
+        required: false
+        default: ''
+      runtime:
+        description: Generate runtime packages ("false" = upload only the main app file, skip the dependencies artifact and runtime generation)
+        required: false
+        default: 'true'
 
 run-name: 'Upload ${{ inputs.repository }} ${{ inputs.tag }} (${{ inputs.appVersion }})'
 
@@ -62,6 +70,8 @@ jobs:
           REPO: ${{ steps.repo.outputs.full }}
           TAG: ${{ inputs.tag }}
           APP_VERSION: ${{ inputs.appVersion }}
+          APP_FOLDERS: ${{ inputs.appFolders }}
+          RUNTIME: ${{ inputs.runtime }}
         run: |
           New-Item -ItemType Directory -Path release | Out-Null
           gh release download $env:TAG --repo $env:REPO --pattern '*-Apps-*.zip' --dir release
@@ -72,22 +82,46 @@ jobs:
           if ($env:APP_VERSION) {
             $apps = @($apps | Where-Object { $_.Name -like "*_$($env:APP_VERSION).app" })
           }
+
+          # Only upload the apps of the selected folders: their app.json (at the release tag) gives
+          # publisher and name, and the release file names are Publisher_Name_Version.app
+          $folders = @("$($env:APP_FOLDERS)" -split ',' | ForEach-Object { $_.Trim().Trim('/', '\') } | Where-Object { $_ })
+          if ($folders.Count -gt 0) {
+            $selected = @()
+            foreach ($folder in $folders) {
+              $path = ($folder -split '[\\/]' | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
+              $raw = gh api "repos/$($env:REPO)/contents/$path/app.json?ref=$([uri]::EscapeDataString($env:TAG))" -H 'Accept: application/vnd.github.raw+json'
+              if ($LASTEXITCODE -ne 0) { throw "Could not read $folder/app.json at $($env:TAG) of $($env:REPO)" }
+              $appJson = (($raw -join "`n").TrimStart([char]0xFEFF)) | ConvertFrom-Json
+              $prefix = "$($appJson.publisher)_$($appJson.name)_" -replace '[\x00-\x1f\\/:*?"<>|]', ''
+              $pattern = '^' + [regex]::Escape($prefix) + '\d+(\.\d+)*\.app$'
+              $matched = @($apps | Where-Object { $_.Name -match $pattern })
+              if ($matched.Count -eq 0) { throw "No .app file found for folder '$folder' ($prefix*.app) on release $($env:TAG)" }
+              $selected += $matched
+            }
+            $apps = @($selected | Sort-Object FullName -Unique)
+          }
           if ($apps.Count -eq 0) { throw "No .app files found for version '$($env:APP_VERSION)'" }
           New-Item -ItemType Directory -Path upload | Out-Null
           $apps | ForEach-Object { Copy-Item $_.FullName upload; Write-Host "Will upload $($_.Name)" }
 
           # Dependency apps (e.g. the PrintVis base app) are needed to compile the runtime packages
-          New-Item -ItemType Directory -Path release-deps | Out-Null
-          gh release download $env:TAG --repo $env:REPO --pattern '*-Dependencies-*.zip' --dir release-deps
-          $global:LASTEXITCODE = 0
-          $depZips = @(Get-ChildItem release-deps -Filter *.zip)
-          if ($depZips.Count -eq 0) {
-            Write-Host "::warning::No Dependencies artifact found on release $($env:TAG) of $($env:REPO). Runtime packages can't be compiled when the app has non-Microsoft dependencies."
-          }
           New-Item -ItemType Directory -Path upload-deps | Out-Null
-          $depZips | ForEach-Object { Expand-Archive -Path $_.FullName -DestinationPath deps -Force }
-          if (Test-Path deps) {
-            Get-ChildItem deps -Recurse -Filter *.app | ForEach-Object { Copy-Item $_.FullName upload-deps -Force; Write-Host "Will upload dependency $($_.Name)" }
+          if ("$($env:RUNTIME)".Trim() -eq 'false') {
+            Write-Host "Runtime generation disabled: skipping the Dependencies artifact"
+          }
+          else {
+            New-Item -ItemType Directory -Path release-deps | Out-Null
+            gh release download $env:TAG --repo $env:REPO --pattern '*-Dependencies-*.zip' --dir release-deps
+            $global:LASTEXITCODE = 0
+            $depZips = @(Get-ChildItem release-deps -Filter *.zip)
+            if ($depZips.Count -eq 0) {
+              Write-Host "::warning::No Dependencies artifact found on release $($env:TAG) of $($env:REPO). Runtime packages can't be compiled when the app has non-Microsoft dependencies."
+            }
+            $depZips | ForEach-Object { Expand-Archive -Path $_.FullName -DestinationPath deps -Force }
+            if (Test-Path deps) {
+              Get-ChildItem deps -Recurse -Filter *.app | ForEach-Object { Copy-Item $_.FullName upload-deps -Force; Write-Host "Will upload dependency $($_.Name)" }
+            }
           }
 
       - name: Azure login
@@ -101,8 +135,11 @@ jobs:
         shell: pwsh
         env:
           BASE_NAME: ${{ vars.BASE_NAME }}
+          RUNTIME: ${{ inputs.runtime }}
         run: |
           $backend = "https://$($env:BASE_NAME)-func.azurewebsites.net"
+          $uploadUri = "$backend/api/upload"
+          if ("$($env:RUNTIME)".Trim() -eq 'false') { $uploadUri += '?runtime=false' }
           $token = az account get-access-token --resource https://management.core.windows.net/ --query accessToken -o tsv
           Write-Host "::add-mask::$token"
           $dependencies = @(Get-ChildItem upload-deps -Filter *.app)
@@ -110,5 +147,5 @@ jobs:
             Write-Host "Uploading $($app.Name) with $($dependencies.Count) dependency app(s)"
             $form = @{ apps = $app }
             if ($dependencies.Count -gt 0) { $form.dependencies = $dependencies }
-            Invoke-RestMethod -Method Post -Uri "$backend/api/upload" -Headers @{ Authorization = "Bearer $token" } -Form $form | ConvertTo-Json -Depth 5 | Write-Host
+            Invoke-RestMethod -Method Post -Uri $uploadUri -Headers @{ Authorization = "Bearer $token" } -Form $form | ConvertTo-Json -Depth 5 | Write-Host
           }
