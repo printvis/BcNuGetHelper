@@ -18,17 +18,17 @@ on:
       appVersion:
         description: App version to upload (only apps with this version are uploaded; empty = all apps)
         required: false
-        default: ''
+        default: ""
       appFolders:
         description: Comma-separated app folders in the repository to upload, e.g. "PrintVisApp" (only the apps defined by their app.json are uploaded; empty = all apps in the release)
         required: false
-        default: ''
+        default: ""
       runtime:
         description: Generate runtime packages ("false" = upload only the main app file, skip the dependencies artifact and runtime generation)
         required: false
-        default: 'true'
+        default: "true"
 
-run-name: 'Upload ${{ inputs.repository }} ${{ inputs.tag }} (${{ inputs.appVersion }})'
+run-name: "Upload ${{ inputs.repository }} ${{ inputs.tag }} (${{ inputs.appVersion }})"
 
 permissions:
   id-token: write
@@ -79,6 +79,7 @@ jobs:
           if ($zips.Count -eq 0) { throw "No Apps artifact found on release $($env:TAG) of $($env:REPO)" }
           $zips | ForEach-Object { Expand-Archive -Path $_.FullName -DestinationPath apps -Force }
           $apps = @(Get-ChildItem apps -Recurse -Filter *.app)
+          $releaseApps = $apps
           if ($env:APP_VERSION) {
             $apps = @($apps | Where-Object { $_.Name -like "*_$($env:APP_VERSION).app" })
           }
@@ -102,11 +103,12 @@ jobs:
             $apps = @($selected | Sort-Object FullName -Unique)
           }
           if ($apps.Count -eq 0) { throw "No .app files found for version '$($env:APP_VERSION)'" }
-          New-Item -ItemType Directory -Path upload | Out-Null
-          $apps | ForEach-Object { Copy-Item $_.FullName upload; Write-Host "Will upload $($_.Name)" }
 
-          # Dependency apps (e.g. the PrintVis base app) are needed to compile the runtime packages
-          New-Item -ItemType Directory -Path upload-deps | Out-Null
+          # Dependency apps (e.g. the PrintVis base app) are needed to compile the runtime packages.
+          # Every app only gets the dependencies it needs (transitively) instead of the whole
+          # Dependencies artifact: that artifact can hold older versions of the app itself and its
+          # sibling apps, which bloats the upload past the function app's request size limit.
+          $candidates = @($releaseApps)
           if ("$($env:RUNTIME)".Trim() -eq 'false') {
             Write-Host "Runtime generation disabled: skipping the Dependencies artifact"
           }
@@ -120,9 +122,84 @@ jobs:
             }
             $depZips | ForEach-Object { Expand-Archive -Path $_.FullName -DestinationPath deps -Force }
             if (Test-Path deps) {
-              Get-ChildItem deps -Recurse -Filter *.app | ForEach-Object { Copy-Item $_.FullName upload-deps -Force; Write-Host "Will upload dependency $($_.Name)" }
+              $candidates += @(Get-ChildItem deps -Recurse -Filter *.app)
             }
           }
+
+          Add-Type -AssemblyName System.IO.Compression
+
+          # Reads Id, Name, Publisher, Version and the dependencies from the NavxManifest.xml of an .app file
+          function Get-AppManifest([System.IO.FileInfo] $File) {
+            $bytes = [System.IO.File]::ReadAllBytes($File.FullName)
+            if ($bytes.Length -lt 8 -or [System.Text.Encoding]::ASCII.GetString($bytes, 0, 4) -ne 'NAVX') { throw "$($File.Name) is not a valid .app file" }
+            $headerSize = [BitConverter]::ToInt32($bytes, 4)
+            $stream = [System.IO.MemoryStream]::new($bytes, $headerSize, $bytes.Length - $headerSize)
+            $zip = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Read)
+            try {
+              $entry = $zip.GetEntry('NavxManifest.xml')
+              if (-not $entry) { throw "NavxManifest.xml not found in $($File.Name)" }
+              $reader = [System.IO.StreamReader]::new($entry.Open(), $true)
+              try { $xml = [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
+            }
+            finally { $zip.Dispose(); $stream.Dispose() }
+            $appNode = $xml.SelectSingleNode("//*[local-name()='App']")
+            $dependencies = @($xml.SelectNodes("//*[local-name()='Dependency']") | ForEach-Object {
+              [PSCustomObject]@{
+                Id = "$($_.GetAttribute('Id'))".ToLowerInvariant()
+                Name = $_.GetAttribute('Name')
+                Publisher = $_.GetAttribute('Publisher')
+                MinVersion = if ($_.GetAttribute('MinVersion')) { [version]$_.GetAttribute('MinVersion') } else { [version]'0.0.0.0' }
+              }
+            })
+            [PSCustomObject]@{
+              File = $File
+              Id = "$($appNode.GetAttribute('Id'))".ToLowerInvariant()
+              Name = $appNode.GetAttribute('Name')
+              Version = [version]$appNode.GetAttribute('Version')
+              Dependencies = $dependencies
+            }
+          }
+
+          $manifests = @($candidates | Sort-Object FullName -Unique | ForEach-Object { Get-AppManifest $_ })
+
+          # Transitive dependencies of an app: for every dependency the highest candidate version
+          # that satisfies the minimum version. Dependencies without a candidate (Microsoft apps)
+          # come with the Business Central artifact when the runtime packages are compiled.
+          function Get-AppDependencies($Manifest) {
+            $found = @()
+            $seen = @{ $Manifest.Id = $true }
+            $queue = [System.Collections.Generic.Queue[object]]::new()
+            $queue.Enqueue($Manifest)
+            while ($queue.Count -gt 0) {
+              $current = $queue.Dequeue()
+              foreach ($dependency in $current.Dependencies) {
+                if ($seen.ContainsKey($dependency.Id)) { continue }
+                $seen[$dependency.Id] = $true
+                $match = @($manifests | Where-Object { $_.Id -eq $dependency.Id -and $_.Version -ge $dependency.MinVersion } | Sort-Object Version -Descending) | Select-Object -First 1
+                if ($match) {
+                  $found += $match
+                  $queue.Enqueue($match)
+                }
+                elseif ($dependency.Publisher -ne 'Microsoft') {
+                  Write-Host "::warning::$($Manifest.File.Name) depends on '$($dependency.Name)' $($dependency.MinVersion) by $($dependency.Publisher), which is not part of release $($env:TAG). Its runtime packages may fail to compile."
+                }
+              }
+            }
+            $found
+          }
+
+          $plan = @()
+          foreach ($app in $apps) {
+            $manifest = $manifests | Where-Object { $_.File.FullName -eq $app.FullName } | Select-Object -First 1
+            $dependencyFiles = @()
+            if ("$($env:RUNTIME)".Trim() -ne 'false') {
+              $dependencyFiles = @(Get-AppDependencies $manifest | ForEach-Object { $_.File.FullName })
+            }
+            Write-Host "Will upload $($app.Name) with $($dependencyFiles.Count) dependency app(s)"
+            $dependencyFiles | ForEach-Object { Write-Host "  dependency $([System.IO.Path]::GetFileName($_))" }
+            $plan += [PSCustomObject]@{ app = $app.FullName; dependencies = $dependencyFiles }
+          }
+          ConvertTo-Json -InputObject @($plan) -Depth 4 | Set-Content upload-plan.json
 
       - name: Azure login
         uses: azure/login@v3
@@ -142,10 +219,24 @@ jobs:
           if ("$($env:RUNTIME)".Trim() -eq 'false') { $uploadUri += '?runtime=false' }
           $token = az account get-access-token --resource https://management.core.windows.net/ --query accessToken -o tsv
           Write-Host "::add-mask::$token"
-          $dependencies = @(Get-ChildItem upload-deps -Filter *.app)
-          foreach ($app in Get-ChildItem upload -Filter *.app) {
-            Write-Host "Uploading $($app.Name) with $($dependencies.Count) dependency app(s)"
+          # Azure Functions rejects request bodies above 100 MB (FUNCTIONS_REQUEST_BODY_SIZE_LIMIT)
+          $maxBodyBytes = 95MB
+          foreach ($entry in @(Get-Content upload-plan.json -Raw | ConvertFrom-Json)) {
+            $app = Get-Item -LiteralPath $entry.app
+            $dependencies = @($entry.dependencies | Where-Object { $_ } | ForEach-Object { Get-Item -LiteralPath $_ })
+            $bodyBytes = $app.Length + ($dependencies | Measure-Object Length -Sum).Sum
+            Write-Host "Uploading $($app.Name) with $($dependencies.Count) dependency app(s) ($([math]::Round($bodyBytes / 1MB, 1)) MB)"
+            if ($bodyBytes -gt $maxBodyBytes) {
+              Write-Host "::warning::The upload of $($app.Name) is $([math]::Round($bodyBytes / 1MB, 1)) MB and may exceed the function app's request size limit"
+            }
             $form = @{ apps = $app }
             if ($dependencies.Count -gt 0) { $form.dependencies = $dependencies }
-            Invoke-RestMethod -Method Post -Uri $uploadUri -Headers @{ Authorization = "Bearer $token" } -Form $form | ConvertTo-Json -Depth 5 | Write-Host
+            try {
+              Invoke-RestMethod -Method Post -Uri $uploadUri -Headers @{ Authorization = "Bearer $token" } -Form $form | ConvertTo-Json -Depth 5 | Write-Host
+            }
+            catch {
+              $status = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 'no response' }
+              Write-Host "::error::Upload of $($app.Name) failed (HTTP $status): $($_.ErrorDetails.Message)"
+              throw
+            }
           }
