@@ -80,6 +80,7 @@ public class PackageDeleteFunction(FeedStorage storage, AdminAuthenticator admin
             await storage.DeletePackageIdsAsync(PackageBuilder.FeedSymbols, symbolsIds, ct);
             await storage.DeletePackageIdsAsync(PackageBuilder.FeedRuntime, runtimeIds, ct);
             await storage.DeleteLogosAsync(appPackageIds, ct);
+            await storage.DeletePrivateMarkersAsync(prefixes, ct);
 
             logger.LogInformation("Deleted all versions for {AppId}", guid);
             return new OkObjectResult(new

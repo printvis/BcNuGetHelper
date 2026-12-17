@@ -374,6 +374,77 @@ public class FeedStorage(BlobServiceClient blobServiceClient)
 
     private static string RuntimeDisabledPath(string packageId, string version) =>
         $"{PackageBuilder.FeedApps}/{packageId.ToLowerInvariant()}/{version.ToLowerInvariant()}/runtime/disabled";
+
+    /// <summary>
+    /// Returns the publisher.name of the app a package id belongs to: the app and symbols packages
+    /// (publisher.name.appId), the runtime indirect package (publisher.name.runtime.appId) and the
+    /// compiled runtime packages (publisher.name.runtime-version). Null if the id doesn't follow the convention.
+    /// </summary>
+    public static string? GetAppPrefix(string packageId)
+    {
+        var parts = packageId.ToLowerInvariant().Split('.');
+        if (parts.Length < 3 || parts[0].Length == 0 || parts[1].Length == 0)
+        {
+            return null;
+        }
+        var kind = parts[2];
+        var isAppPackage = Guid.TryParse(kind, out _)
+            || kind == "runtime"
+            || kind.StartsWith("runtime-", StringComparison.Ordinal);
+        return isAppPackage ? $"{parts[0]}.{parts[1]}" : null;
+    }
+
+    // A private app has a marker blob per publisher.name (shared by its app, symbols and runtime
+    // packages) outside the feed prefixes, so the feed scan ignores it. It is read per request
+    // instead of cached, so a change is effective on every function app instance at once.
+    public async Task SetPrivateAsync(string appPrefix, bool isPrivate, CancellationToken ct)
+    {
+        var blob = _container.GetBlobClient(PrivateMarkerPath(appPrefix));
+        if (isPrivate)
+        {
+            await _container.CreateIfNotExistsAsync(cancellationToken: ct);
+            await blob.UploadAsync(new BinaryData("private"), overwrite: true, cancellationToken: ct);
+        }
+        else
+        {
+            try
+            {
+                await blob.DeleteIfExistsAsync(cancellationToken: ct);
+            }
+            catch (RequestFailedException ex) when (ex.ErrorCode == BlobErrorCode.ContainerNotFound)
+            {
+                // Nothing stored yet
+            }
+        }
+    }
+
+    public async Task<bool> IsPrivateAsync(string packageId, CancellationToken ct)
+    {
+        var prefix = GetAppPrefix(packageId);
+        if (prefix is null)
+        {
+            return false;
+        }
+        try
+        {
+            return await _container.GetBlobClient(PrivateMarkerPath(prefix)).ExistsAsync(ct);
+        }
+        catch (RequestFailedException ex) when (ex.ErrorCode == BlobErrorCode.ContainerNotFound)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Removes the private markers of apps that were deleted entirely.</summary>
+    public async Task DeletePrivateMarkersAsync(IEnumerable<string> appPrefixes, CancellationToken ct)
+    {
+        foreach (var prefix in appPrefixes)
+        {
+            await SetPrivateAsync(prefix, isPrivate: false, ct);
+        }
+    }
+
+    private static string PrivateMarkerPath(string appPrefix) => $"private/{appPrefix.ToLowerInvariant()}";
 }
 
 /// <summary>Scans the package blobs into memory during startup.</summary>

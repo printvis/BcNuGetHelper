@@ -213,6 +213,66 @@ foreach ($package in $uploaded) {
     }
 }
 
+# --- Private apps ---
+# Content of a private app needs an access key even when its feed is public; metadata is unaffected.
+# The first two uploads use runtime=false so they don't dispatch the runtime workflow again; the last
+# one restores runtime generation and makes the app public.
+Write-Host "Testing private apps"
+$privateArtifact = $artifacts | Select-Object -First 1
+
+function Send-AppUpload($artifact, [string] $query, [bool] $withDependencies) {
+    $form = @{}
+    $i = 0
+    foreach ($app in $artifact.Apps) { $form["app$i"] = Get-Item $app.FullName; $i++ }
+    if ($withDependencies -and $artifact.DepsZip) { $form['dependencies'] = Get-Item $artifact.DepsZip }
+    $response = Invoke-WebRequest -Method Post -Uri "$BaseUrl/api/upload?$query" -Headers $adminHeaders -Form $form -SkipHttpErrorCheck
+    Assert ($response.StatusCode -eq 200) "upload with '$query' succeeded (got $($response.StatusCode): $($response.Content))"
+    return @(($response.Content | ConvertFrom-Json).packages)
+}
+
+function Assert-ContentAccess([object[]] $packages, [bool] $isPrivate) {
+    foreach ($package in $packages) {
+        $id = $package.packageId
+        $version = $package.version
+        foreach ($feed in @("apps", "symbols")) {
+            $feedUrl = "$BaseUrl/api/$feed"
+            $anonNupkg = Invoke-WebRequest "$feedUrl/package/$id/$version/$id.$version.nupkg" -SkipHttpErrorCheck
+            $anonDownload = Invoke-WebRequest "$feedUrl/download/$id/$version" -SkipHttpErrorCheck
+            if ($isPrivate) {
+                Assert ($anonNupkg.StatusCode -eq 401) "anonymous nupkg of private $id in '$feed' is gated (got $($anonNupkg.StatusCode))"
+                Assert ($anonDownload.StatusCode -eq 401) "anonymous download of private $id in '$feed' is gated (got $($anonDownload.StatusCode))"
+            }
+            else {
+                Assert ($anonNupkg.StatusCode -in 200, 401) "anonymous nupkg of $id in '$feed' follows the feed (got $($anonNupkg.StatusCode))"
+                Assert ($anonDownload.StatusCode -in 200, 401) "anonymous download of $id in '$feed' follows the feed (got $($anonDownload.StatusCode))"
+            }
+            $keyedNupkg = Invoke-WebRequest "$feedUrl/package/$id/$version/$id.$version.nupkg" -Headers $feedHeaders -SkipHttpErrorCheck
+            $keyedDownload = Invoke-WebRequest "$feedUrl/download/$id/$version" -Headers $feedHeaders -SkipHttpErrorCheck
+            Assert ($keyedNupkg.StatusCode -eq 200) "access key downloads nupkg of $id in '$feed' (got $($keyedNupkg.StatusCode))"
+            Assert ($keyedDownload.StatusCode -eq 200) "access key downloads $id in '$feed' (got $($keyedDownload.StatusCode))"
+        }
+        if ($isPrivate -and $metadataPublic) {
+            $anonNuspec = Invoke-WebRequest "$BaseUrl/api/apps/package/$id/$version/$id.nuspec" -SkipHttpErrorCheck
+            Assert ($anonNuspec.StatusCode -eq 200) "nuspec of private $id stays public (got $($anonNuspec.StatusCode))"
+        }
+    }
+}
+
+$invalid = Invoke-WebRequest -Method Post -Uri "$BaseUrl/api/upload?private=maybe" -Headers $adminHeaders `
+    -Form @{ app0 = Get-Item $privateArtifact.Apps[0].FullName } -SkipHttpErrorCheck
+Assert ($invalid.StatusCode -eq 400) "upload with an invalid private value is rejected (got $($invalid.StatusCode))"
+
+$privatePackages = Send-AppUpload $privateArtifact "private=true&runtime=false" $false
+Assert-ContentAccess $privatePackages $true
+Send-AppUpload $privateArtifact "runtime=false" $false | Out-Null
+Write-Host "  re-upload without 'private' keeps the setting"
+Assert-ContentAccess $privatePackages $true
+
+$restoreQuery = "private=false"
+if ($privateArtifact.Country) { $restoreQuery += "&country=$($privateArtifact.Country)" }
+Send-AppUpload $privateArtifact $restoreQuery $true | Out-Null
+Assert-ContentAccess $privatePackages $false
+
 # Uploaded packages are left in the storage account on purpose; only the test key is removed
 Invoke-WebRequest -Method Delete -Uri "$BaseUrl/api/accesskeys/$keyName" -Headers $adminHeaders -SkipHttpErrorCheck | Out-Null
 

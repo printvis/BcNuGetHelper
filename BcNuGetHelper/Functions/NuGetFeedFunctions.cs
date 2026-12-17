@@ -194,9 +194,12 @@ public class NuGetFeedFunctions(FeedStorage storage, AccessKeyStore accessKeys)
             return new NotFoundResult();
         }
 
-        // Metadata (nuspec) is readable when any feed is public; the .nupkg content is always gated per feed.
+        // Metadata (nuspec) is readable when any feed is public; the .nupkg content is gated per feed
+        // and, for private apps, by an access key even when the feed is public.
         var isNuspec = fileName.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase);
-        var authorized = (isNuspec && AnyFeedPublic) || await IsAuthorizedAsync(req, feed, ct);
+        var authorized = isNuspec
+            ? AnyFeedPublic || await IsAuthorizedAsync(req, feed, ct)
+            : await IsContentAuthorizedAsync(req, feed, id, ct);
         if (!authorized)
         {
             return Unauthorized(req);
@@ -271,7 +274,7 @@ public class NuGetFeedFunctions(FeedStorage storage, AccessKeyStore accessKeys)
         {
             return new NotFoundResult();
         }
-        if (!await IsAuthorizedAsync(req, feed, ct))
+        if (!await IsContentAuthorizedAsync(req, feed, id, ct))
         {
             return Unauthorized(req);
         }
@@ -373,12 +376,16 @@ public class NuGetFeedFunctions(FeedStorage storage, AccessKeyStore accessKeys)
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
         StringComparer.OrdinalIgnoreCase);
 
-    private async Task<bool> IsAuthorizedAsync(HttpRequest req, string feed, CancellationToken ct)
+    private async Task<bool> IsAuthorizedAsync(HttpRequest req, string feed, CancellationToken ct) =>
+        PublicFeeds.Contains(feed) || await HasFeedReadKeyAsync(req, feed, ct);
+
+    // Content of a private app needs an access key even when its feed is public.
+    private async Task<bool> IsContentAuthorizedAsync(HttpRequest req, string feed, string id, CancellationToken ct) =>
+        (PublicFeeds.Contains(feed) && !await storage.IsPrivateAsync(id, ct))
+        || await HasFeedReadKeyAsync(req, feed, ct);
+
+    private async Task<bool> HasFeedReadKeyAsync(HttpRequest req, string feed, CancellationToken ct)
     {
-        if (PublicFeeds.Contains(feed))
-        {
-            return true;
-        }
         var token = ExtractToken(req);
         if (string.IsNullOrEmpty(token))
         {
