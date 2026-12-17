@@ -10,8 +10,10 @@ dependencies and a table of all versions with direct download links for every
 public feed (apps / runtime / symbols).
 
 Only feeds listed in -PublicFeeds get download buttons, because browser downloads
-of a private feed would require a token. If no feed is public, only the front page
-is rendered and no apps are listed.
+of a private feed would require a token. A version left without any download button
+(e.g. an app uploaded with runtime=false while only the runtime feed is public) gets a
+Full App button instead; the browser then asks for an access key. If no feed is public,
+only the front page is rendered and no apps are listed.
 #>
 [CmdletBinding()]
 param(
@@ -83,6 +85,16 @@ function Get-DisplayName([string] $packageId) {
     $parts = $packageId.Split(".")
     if ($parts.Count -ge 3) { return $parts[1] }
     return $packageId
+}
+
+# Download buttons (.app, plus .nupkg unless hidden) for one version in the apps or symbols feed.
+function New-FeedButtons([string] $Feed, [string] $Id, [string] $Version, [string] $Title = "") {
+    $label = if ($Feed -eq 'apps') { 'Full App' } elseif ($Feed -eq 'symbols') { 'Symbols App' } else { $feedLabels[$Feed] }
+    $titleAttr = if ($Title) { " title=`"$(Encode $Title)`"" } else { "" }
+    $appUrl = "$BaseUrl/api/$Feed/download/$(Encode $Id)/$(Encode $Version)"
+    $nupkgUrl = "$BaseUrl/api/$Feed/package/$(Encode $Id)/$(Encode $Version)/$(Encode $Id).$(Encode $Version).nupkg"
+    $nupkgBtn = if ($showNupkg) { "<a class=`"btn btn-alt`" href=`"$nupkgUrl`"$titleAttr>$(Encode $label)</a>" } else { "" }
+    return "<span class=`"dl-pair`"><a class=`"btn`" href=`"$appUrl`"$titleAttr>$(Encode $label)</a>$nupkgBtn</span>"
 }
 
 function New-Page {
@@ -297,7 +309,7 @@ foreach ($app in $apps) {
 
     $rows = foreach ($v in $versionsDesc) {
         $ver = $v.version
-        $groups = foreach ($feed in $allFeeds) {
+        $groups = @(foreach ($feed in $allFeeds) {
             if ($publicFeedList -notcontains $feed) { continue }
             if ($feed -eq 'runtime') {
                 if (-not $runtimeIndirectId) { continue }
@@ -330,12 +342,14 @@ foreach ($app in $apps) {
                 $links -join ''
             }
             else {
-                $label = if ($feed -eq 'apps') { 'Full App' } elseif ($feed -eq 'symbols') { 'Symbols App' } else { $feedLabels[$feed] }
-                $appUrl = "$BaseUrl/api/$feed/download/$(Encode $id)/$(Encode $ver)"
-                $nupkgUrl = "$BaseUrl/api/$feed/package/$(Encode $id)/$(Encode $ver)/$(Encode $id).$(Encode $ver).nupkg"
-                $nupkgBtn = if ($showNupkg) { "<a class=`"btn btn-alt`" href=`"$nupkgUrl`">$(Encode $label)</a>" } else { "" }
-                "<span class=`"dl-pair`"><a class=`"btn`" href=`"$appUrl`">$(Encode $label)</a>$nupkgBtn</span>"
+                New-FeedButtons -Feed $feed -Id $id -Version $ver
             }
+        })
+        # A version without any public download (e.g. uploaded with runtime=false while only the runtime
+        # feed is public) falls back to the full app. Its feed isn't public, so the link asks for an access key.
+        # The @() above matters: an empty foreach result is $null, and @($null).Count would be 1.
+        if ($groups.Count -eq 0) {
+            $groups = New-FeedButtons -Feed 'apps' -Id $id -Version $ver -Title "Requires an access key"
         }
         "<tr><td>$(Encode $ver)</td><td>$($groups -join '')</td></tr>"
     }
