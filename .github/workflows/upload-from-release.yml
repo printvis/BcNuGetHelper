@@ -1,8 +1,11 @@
 name: Upload From Release
 
-# Downloads the app(s) and their dependency apps attached to a GitHub release in another repository of the same
-# owner and uploads them to the BcNuGetHelper function app. Dispatched by the
-# "Check AppSource Submission And Upload" workflow of the app repositories.
+# Downloads the app(s) attached to a GitHub release in another repository of the same owner and
+# uploads them to the BcNuGetHelper function app. By default every app of the release is uploaded
+# together with the release's Dependencies artifact (used to generate runtime packages).
+#  - appFolders: only upload the apps of these repository folders (matched via their app.json)
+#  - runtime=false: upload only the app file, skipping the Dependencies artifact and runtime generation
+# Dispatched by the "Check AppSource Submission And Upload" workflow of the app repositories.
 # Requires the GH_APP_CLIENT_ID variable and GH_APP_PRIVATE_KEY secret (GitHub App
 # installed on the app repositories with Contents: read).
 
