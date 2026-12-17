@@ -25,13 +25,13 @@ Each feed implements the NuGet v3 resources needed by [BcContainerHelper](https:
 - **PackageBaseAddress (flat container)** —
   - `GET api/{feed}/package/{id}/index.json` (version list)
   - `GET api/{feed}/package/{id}/{version}/{id}.{version}.nupkg` (download)
-- **Direct .app download** — `GET api/{feed}/download/{id}/{version}` returns the raw `.app` for that flavor. `{version}` may be `latest`. These are stable, non-expiring URLs (anonymous for public feeds).
+- **Direct .app download** — `GET api/{feed}/download/{id}/{version}` returns the raw `.app` for that flavor. `{version}` may be `latest`. These are stable, non-expiring URLs (anonymous for public feeds, except for [private apps](#private-apps)).
 - **Logo** — `GET api/logo/{id}` (or `api/logo/{id}/{version}`) returns the app logo extracted from the `.app` on upload.
 - **NuGet push** — `PUT api/{feed}/api/v2/package` stores a prebuilt `.nupkg` verbatim into the feed (standard NuGet push, requires a **write** or **readwrite** access key for that feed). This is how the runtime workflow publishes compiled packages; the upload endpoint below is the path that converts `.app` files into packages.
 
 To publish Business Central apps, use the upload endpoint (it does the `.app` → package conversion):
 
-- **Upload** — `POST api/upload` (requires a Microsoft Entra bearer token via the `Authorization: Bearer` header). Accepts a raw `.app` file body or `multipart/form-data` with one or more `.app` files (Business Central apps). Files posted under the `dependencies` form field (`.app` files or a `.zip`) are stored as the app's compilation **dependencies** — they're not published as packages, but are kept per app+version and passed to the runtime workflow so runtime packages can be (re)generated for new Business Central versions. Optional query parameters control runtime package generation for the uploaded app(s): `country` (default `w1`), `additionalCountries` (comma-separated), and `artifactType` (`sandbox` or `onprem`, default `sandbox`). Pass `runtime=false` to **skip runtime generation** for the uploaded app(s): no runtime workflow is dispatched, `dependencies` files are ignored, and the app is excluded from the scheduled [regeneration](#regenerating-for-new-business-central-versions) (uploading the same version again without `runtime=false` re-enables it).
+- **Upload** — `POST api/upload` (requires a Microsoft Entra bearer token via the `Authorization: Bearer` header). Accepts a raw `.app` file body or `multipart/form-data` with one or more `.app` files (Business Central apps). Files posted under the `dependencies` form field (`.app` files or a `.zip`) are stored as the app's compilation **dependencies** — they're not published as packages, but are kept per app+version and passed to the runtime workflow so runtime packages can be (re)generated for new Business Central versions. Optional query parameters control runtime package generation for the uploaded app(s): `country` (default `w1`), `additionalCountries` (comma-separated), and `artifactType` (`sandbox` or `onprem`, default `sandbox`). Pass `runtime=false` to **skip runtime generation** for the uploaded app(s): no runtime workflow is dispatched, `dependencies` files are ignored, and the app is excluded from the scheduled [regeneration](#regenerating-for-new-business-central-versions) (uploading the same version again without `runtime=false` re-enables it). Pass `private=true` to make the uploaded app(s) [private](#private-apps) or `private=false` to make them public again; omit it to keep the app's current setting (new apps are public).
 - **Remove** — `DELETE api/packages/{appId}` (requires a Microsoft Entra bearer token) removes every package for an app id across all feeds: the full app, the symbols package, and the runtime indirect + compiled packages. Pass `*` (or `all`) as the app id to remove every package. A `version` query parameter (default `*` = all versions) narrows deletion to a single app version, which also removes every compiled runtime package generated for that version. Also available as the [`Remove Packages`](.github/workflows/remove-packages.yml) workflow (dispatch with an app id and optional version; authenticates via OIDC).
 
 Uploaded apps are processed with the [AL development tools](https://learn.microsoft.com/dynamics365/business-central/dev-itpro/developer/devenv-al-tool-package) (`altool`, bundled with the deployment): the manifest (id, name, publisher, version, dependencies) is extracted, a symbols-only package is created for the symbols feed, and everything is wrapped as NuGet packages with dependency information and stored under `{feed}/{packageId}/{version}/` in the `packages` blob container.
@@ -41,6 +41,15 @@ Uploaded apps are processed with the [AL development tools](https://learn.micros
 Each feed is either **public** (anonymous read access) or **private** (requires an access key). Which feeds are public is controlled by the `PUBLIC_FEEDS` repository variable; all feeds are private by default.
 
 Package **metadata** (service index, search, version lists, nuspec and logo) is served anonymously as soon as **at least one** feed is public \u2014 only the package/app **content** downloads (`.nupkg` files and the `api/{feed}/download/...` `.app` endpoint) remain gated per feed. If **no** feed is public, metadata also requires an access key, so a fully private deployment exposes nothing anonymously.
+
+### Private apps
+
+A feed being public doesn't have to expose every app. Upload an app with `private=true` (see the [upload endpoint](#endpoints) and the `private` input of [`Upload From Release`](#adding-an-app-repository-to-the-feed)) to make it **private**: its package/app **content** downloads (`.nupkg` and `api/{feed}/download/...`) then require an access key with read access to the feed, even on a public feed, in every feed (apps, symbols and runtime packages). Package **metadata** (search, version lists, nuspec, logo) stays visible exactly as for other apps, so NuGet clients can see a private app but get `401` on download without a key.
+
+- The setting belongs to the app (publisher + name), not to a single version. Uploading again with `private=false` makes it public; omitting `private` keeps the current setting, and new apps are public.
+- Any access key that can read the feed can download private apps; keys are not scoped per app.
+- Removing all versions of an app (`DELETE api/packages/{appId}`) also clears its private setting.
+- The [website](#website-github-pages) is unaffected and still lists private apps; their download links only work with an access key.
 
 Access keys are managed through Entra-protected endpoints (also usable by allow-listed GitHub users via the [token management web app](#token-management-web-app)):
 
@@ -103,17 +112,18 @@ Invoke-RestMethod `
 
 The [`Upload From Release`](.github/workflows/upload-from-release.yml) workflow downloads the apps attached to a GitHub release of another repository of the same owner (the AL-Go `*-Apps-*.zip` artifact) and uploads them. Dispatch it with `repository`, `tag` and (optionally) `appVersion`. By default **every** app in the release is uploaded, together with the `*-Dependencies-*.zip` artifact, and runtime packages are generated.
 
-To publish only the main app and no runtime packages, add two inputs:
+To publish only the main app and no runtime packages, or to keep an app private, add inputs:
 
 | Input | Default | Effect |
 |---|---|---|
 | `appFolders` | (empty — all apps in the release) | Comma-separated app folders of the repository, e.g. `PrintVisApp`. Only the apps defined by those folders' `app.json` (publisher + name, matched against the `Publisher_Name_Version.app` file names) are uploaded; the run fails if a folder matches no app in the release |
 | `runtime` | `true` | `false` uploads only the app file: the Dependencies artifact is not downloaded or stored and no runtime packages are generated (passes `runtime=false` to `api/upload`) |
+| `private` | (empty — keep the app's current setting) | `true` makes the uploaded app(s) [private](#private-apps), `false` makes them public again (passes `private=true`/`private=false` to `api/upload`) |
 
 ```powershell
 gh workflow run upload-from-release.yml --repo "<owner>/<fork>" `
     -f repository="<app repo>" -f tag="<release tag>" `
-    -f appFolders="PrintVisApp" -f runtime="false"
+    -f appFolders="PrintVisApp" -f runtime="false" -f private="true"
 ```
 
 Runtime packages that were already published are not removed when a repository switches to `runtime=false`; remove them with the [`Remove Packages`](.github/workflows/remove-packages.yml) workflow.

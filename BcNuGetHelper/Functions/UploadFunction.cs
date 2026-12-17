@@ -39,6 +39,18 @@ public class UploadFunction(
             dependencyFiles.Clear();
         }
 
+        // Empty keeps the app's current setting, so only an explicit true/false changes it.
+        var privateInput = req.Query["private"].ToString().Trim();
+        bool? makePrivate = null;
+        if (privateInput.Length > 0)
+        {
+            if (!bool.TryParse(privateInput, out var parsedPrivate))
+            {
+                return new BadRequestObjectResult("\"private\" must be true or false.");
+            }
+            makePrivate = parsedPrivate;
+        }
+
         var results = new List<UploadedPackage>();
         foreach (var appFile in appFiles)
         {
@@ -65,6 +77,14 @@ public class UploadFunction(
             }
 
             var version = VersionHelper.Normalize(manifest.Version);
+
+            // Set before the packages are stored so the content is never publicly downloadable in between.
+            if (makePrivate is { } isPrivate && FeedStorage.GetAppPrefix(manifest.PackageId) is { } appPrefix)
+            {
+                await storage.SetPrivateAsync(appPrefix, isPrivate, ct);
+                logger.LogInformation("Marked {PackageId} as {Visibility}", manifest.PackageId, isPrivate ? "private" : "public");
+            }
+
             foreach (var feed in PackageBuilder.DirectBuildFeeds)
             {
                 var payload = feed == PackageBuilder.FeedSymbols ? symbolsFile : appFile;

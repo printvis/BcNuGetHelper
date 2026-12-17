@@ -5,6 +5,7 @@ name: Upload From Release
 # together with the release's Dependencies artifact (used to generate runtime packages).
 #  - appFolders: only upload the apps of these repository folders (matched via their app.json)
 #  - runtime=false: upload only the app file, skipping the Dependencies artifact and runtime generation
+#  - private=true|false: make the app(s) private (downloads need an access key even on a public feed) or public; empty keeps the current setting
 # Dispatched by the "Check AppSource Submission And Upload" workflow of the app repositories.
 # Requires the GH_APP_CLIENT_ID variable and GH_APP_PRIVATE_KEY secret (GitHub App
 # installed on the app repositories with Contents: read).
@@ -30,6 +31,10 @@ on:
         description: Generate runtime packages ("false" = upload only the main app file, skip the dependencies artifact and runtime generation)
         required: false
         default: "true"
+      private:
+        description: 'Make the uploaded app(s) private ("true" = downloads always need an access key, even on a public feed; "false" = make public; empty = keep the current setting)'
+        required: false
+        default: ""
 
 run-name: "Upload ${{ inputs.repository }} ${{ inputs.tag }} (${{ inputs.appVersion }})"
 
@@ -216,10 +221,16 @@ jobs:
         env:
           BASE_NAME: ${{ vars.BASE_NAME }}
           RUNTIME: ${{ inputs.runtime }}
+          PRIVATE: ${{ inputs.private }}
         run: |
           $backend = "https://$($env:BASE_NAME)-func.azurewebsites.net"
+          $query = @()
+          if ("$($env:RUNTIME)".Trim() -eq 'false') { $query += 'runtime=false' }
+          $private = "$($env:PRIVATE)".Trim().ToLowerInvariant()
+          if ($private -notin '', 'true', 'false') { throw "Invalid private input '$private': use true, false or leave it empty" }
+          if ($private) { $query += "private=$private" }
           $uploadUri = "$backend/api/upload"
-          if ("$($env:RUNTIME)".Trim() -eq 'false') { $uploadUri += '?runtime=false' }
+          if ($query.Count -gt 0) { $uploadUri += '?' + ($query -join '&') }
           $token = az account get-access-token --resource https://management.core.windows.net/ --query accessToken -o tsv
           Write-Host "::add-mask::$token"
           # Azure Functions rejects request bodies above 100 MB (FUNCTIONS_REQUEST_BODY_SIZE_LIMIT)
