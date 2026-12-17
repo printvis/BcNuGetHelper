@@ -118,6 +118,8 @@ gh workflow run upload-from-release.yml --repo "<owner>/<fork>" `
 
 Runtime packages that were already published are not removed when a repository switches to `runtime=false`; remove them with the [`Remove Packages`](.github/workflows/remove-packages.yml) workflow.
 
+Repositories created from the `AL-Go-AppSource-Template` don't need to dispatch this by hand: its `Check AppSource Submission And Upload` workflow reads the optional `bcNuGetFeed` AL-Go setting (`{ "appFolders": ["PrintVisApp"], "runtime": false }`) and passes these inputs for you.
+
 ## Deployment
 
 Deployment runs entirely from your fork using GitHub Actions and [Bicep](https://learn.microsoft.com/azure/azure-resource-manager/bicep/). The templates live in [`bicep/`](bicep). There is no Terraform state to manage: `az deployment` reconciles against the live resources in your subscription, applying only the differences on each run (ARM *incremental* mode). Removing a resource from a template does **not** delete it — delete such resources manually.
