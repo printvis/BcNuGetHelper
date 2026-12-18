@@ -49,7 +49,8 @@ A feed being public doesn't have to expose every app. Upload an app with `privat
 - The setting belongs to the app (publisher + name), not to a single version. Uploading again with `private=false` makes it public; omitting `private` keeps the current setting, and new apps are public.
 - Any access key that can read the feed can download private apps; keys are not scoped per app.
 - Removing all versions of an app (`DELETE api/packages/{appId}`) also clears its private setting.
-- The [website](#website-github-pages) is unaffected and still lists private apps; their download links only work with an access key.
+- The [website](#website-github-pages) is unaffected and still lists private apps; their download links only work with an access key. Browsers ask for credentials when such a link is opened: enter any user name and the access key as the password (or append `?token=<key>` to the URL).
+- To protect only some apps, add `apps` to `PUBLIC_FEEDS` and upload those apps with `private=true`. Without `apps` in `PUBLIC_FEEDS`, every app in the `apps` feed needs an access key.
 
 Access keys are managed through Entra-protected endpoints (also usable by allow-listed GitHub users via the [token management web app](#token-management-web-app)):
 
@@ -389,6 +390,8 @@ Without a `PackagesStorageAccountName` setting the app falls back to the local A
 A static, brandable catalog website can be published to GitHub Pages. It lists every app that is available on a public feed and, per app, shows the logo, description and dependencies (from the latest version) plus a table of all versions with direct download links for each public feed flavor (Full app / Runtime / Symbols).
 
 Because browser downloads only work for public feeds, the site lists apps only when at least one feed is public (`PUBLIC_FEEDS`). If no feed is public, only the branded front page is rendered. The build reads metadata anonymously from the public feeds — no credentials are used.
+
+A version that would otherwise have no download button (for example an app uploaded with `runtime=false` while only `runtime` is public, so there are no runtime packages) gets a **Full App** download link instead. If the `apps` feed isn't public, that link requires an access key (see [private apps](#private-apps)). Versions that do have public downloads are unchanged.
 
 To enable it:
 
